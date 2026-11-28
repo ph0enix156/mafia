@@ -3,6 +3,7 @@
 <meta name="claude:viewport-fit-sides" content="cover">
 <link rel="preconnect" href="https://fonts.googleapis.com">
 <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Big+Shoulders+Display:wght@600;800&family=IBM+Plex+Sans:wght@400;500;600&family=IBM+Plex+Mono:wght@500&display=swap">
+<script src="https://unpkg.com/peerjs@1.5.4/dist/peerjs.min.js"></script>
 <style>
 /* Layout: a single "card table" column for players; host gets a two-pane console (controls | god view). Committed dark look: it's played at night. */
 :root{
@@ -94,27 +95,155 @@ const ROLES = {
   villager:{name:'Townsperson', team:'town', blurb:'You have no night power. Read the room, find the Mafia and vote them out.', act:'Who do you suspect?'}
 };
 const app = document.getElementById('app');
-let db=createLocalDb(), user=null, me=null, isHost=false, isLocalDb=true;
+let db=null, user=null, me=null, isHost=false, roomCode='', peerMode='';
 let S=null, loaded=false, stale=false;
 let lobby={}, votes={}, secrets={}, acts={}, mySecret=null, myAct=null;
-const ui={showRole:false, killOverride:'', nameDraft:'', hostAddDraft:'', busy:false, err:'',
+const ui={showRole:false, killOverride:'', nameDraft:'', codeDraft:'', hostAddDraft:'', copied:false, busy:false, err:'',
   setup:{mafia:null, doctor:true, detective:true, reveal:true, minutes:5}};
 
 /* ---------- helpers ---------- */
 function h(t,a,...c){const e=document.createElement(t);for(const[k,v]of Object.entries(a||{})){if(v==null||v===false)continue;if(k==='class')e.className=v;else if(k.startsWith('on'))e.addEventListener(k.slice(2),v);else if(k==='value')e.value=v;else if(k==='checked')e.checked=!!v;else e.setAttribute(k,v===true?'':v);}for(const ch of c.flat(9)){if(ch==null||ch===false)continue;e.append(ch instanceof Node?ch:document.createTextNode(String(ch)));}return e;}
 const clone=o=>(o===undefined||o===null)?o:JSON.parse(JSON.stringify(o));
+function genCode(){const ch='ABCDEFGHJKLMNPQRSTUVWXYZ23456789';let s='';for(let i=0;i<5;i++)s+=ch[Math.floor(Math.random()*ch.length)];return s;}
 
-/* ---------- local db fallback (no login required) ---------- */
-function createLocalDb(){
-  const KEY='mafia_night_db_v1';
+/* ---------- room db (PeerJS cross-device + localStorage same-browser) ---------- */
+let activePeer=null, activeConns=new Map(), playerConn=null, roomCleanup=null;
+function destroyRoomNet(){
+  if(roomCleanup){try{roomCleanup();}catch(_){}roomCleanup=null;}
+  activeConns.forEach((_,c)=>{try{c.close();}catch(_){}});
+  activeConns.clear();
+  if(playerConn){try{playerConn.close();}catch(_){}playerConn=null;}
+  if(activePeer){try{activePeer.destroy();}catch(_){}activePeer=null;}
+  peerMode='';
+}
+
+function createRoomDb(code, asHost){
+  destroyRoomNet();
+  const KEY='mafia_night_room_'+code;
   const listeners=new Set();
   let bc=null;
   try{bc=new BroadcastChannel(KEY);bc.onmessage=()=>notify();}catch(_){}
-  const read=()=>{try{return JSON.parse(localStorage.getItem(KEY)||'{}');}catch(_){return{};}};
-  const write=data=>{try{localStorage.setItem(KEY,JSON.stringify(data));}catch(_){}if(bc)try{bc.postMessage(1);}catch(_){}notify();};
+  let mem={};
+  const read=()=>{
+    if(!asHost&&playerConn&&playerConn.open)return mem;
+    try{return JSON.parse(localStorage.getItem(KEY)||'{}');}catch(_){return mem;}
+  };
+  const write=data=>{
+    mem=data;
+    try{localStorage.setItem(KEY,JSON.stringify(data));}catch(_){}
+    if(bc)try{bc.postMessage(1);}catch(_){}
+    notify();
+    if(asHost)broadcastAll();
+  };
   const notify=()=>listeners.forEach(fn=>fn());
-  window.addEventListener('storage',e=>{if(e.key===KEY)notify();});
+  const onStorage=e=>{if(e.key===KEY)notify();};
+  window.addEventListener('storage',onStorage);
+  roomCleanup=()=>{window.removeEventListener('storage',onStorage);if(bc)try{bc.close();}catch(_){}};
+
+  const syncPayload=(pid)=>{
+    const all=read();
+    return {
+      type:'sync',
+      state:all.game?.state??null,
+      lobby:all.lobby||{},
+      votes:all.votes||{},
+      secret:pid?(all.secret?.[pid]??null):null,
+      act:pid?(all.acts?.[pid]??null):null
+    };
+  };
+  function broadcastAll(){
+    activeConns.forEach((pid,conn)=>{
+      if(conn.open)try{conn.send(syncPayload(pid));}catch(_){}
+    });
+  }
+  if(asHost){
+    const existing=read();
+    if(!existing._meta){existing._meta={createdAt:Date.now()};write(existing);}
+    if(typeof Peer!=='undefined'){
+      peerMode='connecting';
+      const startHostPeer=(tryCode)=>{
+        const p=new Peer('mn-'+tryCode);
+        activePeer=p;
+        p.on('open',()=>{peerMode='online';render();});
+        p.on('disconnected',()=>{try{p.reconnect();}catch(_){}});
+        p.on('error',err=>{
+          if(err&&err.type==='unavailable-id'&&!Object.keys(read().lobby||{}).length&&!S){
+            try{p.destroy();}catch(_){}
+            const next=genCode();roomCode=next;sessionStorage.setItem('mafia_room',next);
+            startHostPeer(next);return;
+          }
+          peerMode='local';render();
+        });
+        p.on('connection',conn=>{
+          activeConns.set(conn,null);
+          conn.on('data',msg=>{
+            if(!msg||typeof msg!=='object')return;
+            if(msg.type==='hello'&&msg.me){
+              activeConns.set(conn,msg.me);
+              try{conn.send(syncPayload(msg.me));}catch(_){}
+            }else if(msg.type==='write'){
+              const pid=activeConns.get(conn);
+              if(!pid||msg.id!==pid)return;
+              if(!['lobby','acts','votes'].includes(msg.col))return;
+              const all=read();all[msg.col]=all[msg.col]||{};
+              if(msg.op==='set')all[msg.col][pid]=clone(msg.data);
+              else if(msg.op==='delete')delete all[msg.col][pid];
+              write(all);
+            }
+          });
+          conn.on('close',()=>activeConns.delete(conn));
+        });
+      };
+      startHostPeer(code);
+    }else{peerMode='local';}
+  }
+
   return {
+    connectPlayer(pid){
+      return new Promise((resolve,reject)=>{
+        const tryLocal=()=>{
+          if(localStorage.getItem(KEY)){peerMode='local';notify();resolve();return true;}
+          return false;
+        };
+        if(typeof Peer==='undefined'){
+          if(!tryLocal())reject(new Error('Room '+code+' not found. Check the code and make sure the Host has the game open.'));
+          return;
+        }
+        let settled=false;
+        const p=new Peer();
+        activePeer=p;
+        const timer=setTimeout(()=>{
+          if(settled)return;settled=true;
+          if(!tryLocal())reject(new Error('Could not reach room '+code+'. Check the 5-character code and make sure the Host is online.'));
+        },6500);
+        p.on('open',()=>{
+          const conn=p.connect('mn-'+code,{reliable:true});
+          playerConn=conn;
+          conn.on('open',()=>{
+            peerMode='online';
+            conn.send({type:'hello',me:pid});
+          });
+          conn.on('data',msg=>{
+            if(!msg||msg.type!=='sync')return;
+            mem={
+              game:msg.state?{state:msg.state}:{},
+              lobby:msg.lobby||{},
+              votes:msg.votes||{},
+              secret:msg.secret?{[pid]:msg.secret}:{},
+              acts:msg.act?{[pid]:msg.act}:{}
+            };
+            notify();
+            if(!settled){settled=true;clearTimeout(timer);resolve();}
+          });
+          conn.on('close',()=>{if(!settled){settled=true;clearTimeout(timer);if(!tryLocal())reject(new Error('Disconnected from Host.'));}});
+          conn.on('error',()=>{if(!settled){settled=true;clearTimeout(timer);if(!tryLocal())reject(new Error('Room '+code+' not found.'));}});
+        });
+        p.on('error',()=>{
+          if(settled)return;settled=true;clearTimeout(timer);
+          if(!tryLocal())reject(new Error('Room '+code+' not found. Check the 5-character code.'));
+        });
+      });
+    },
     doc(path){
       const [col,id]=path.split('/');
       const emit=(cb,errCb)=>{
@@ -124,9 +253,23 @@ function createLocalDb(){
         }catch(e){if(errCb)errCb(e);}
       };
       return {
-        async set(val){const all=read();all[col]=all[col]||{};all[col][id]=clone(val);write(all);},
-        async update(patch){const all=read();all[col]=all[col]||{};all[col][id]={...(all[col][id]||{}),...clone(patch)};write(all);},
-        async delete(){const all=read();if(all[col]){delete all[col][id];write(all);}},
+        async set(val){
+          if(!asHost&&playerConn&&playerConn.open){
+            playerConn.send({type:'write',col,id,op:'set',data:clone(val)});
+            mem[col]=mem[col]||{};mem[col][id]=clone(val);notify();return;
+          }
+          const all=read();all[col]=all[col]||{};all[col][id]=clone(val);write(all);
+        },
+        async update(patch){
+          const all=read();all[col]=all[col]||{};all[col][id]={...(all[col][id]||{}),...clone(patch)};write(all);
+        },
+        async delete(){
+          if(!asHost&&playerConn&&playerConn.open){
+            playerConn.send({type:'write',col,id,op:'delete'});
+            if(mem[col])delete mem[col][id];notify();return;
+          }
+          const all=read();if(all[col]){delete all[col][id];write(all);}
+        },
         onSnapshot(cb,errCb){const fn=()=>emit(cb,errCb);listeners.add(fn);fn();return()=>listeners.delete(fn);}
       };
     },
@@ -207,11 +350,20 @@ function tallyView(showButtons){
 }
 
 /* ---------- HOST ---------- */
+function copyRoomCode(){
+  if(!roomCode)return;
+  try{navigator.clipboard?.writeText(roomCode);}catch(_){}
+  ui.copied=true;render();setTimeout(()=>{ui.copied=false;render();},1800);
+}
 function hostView(){
   const p=S?S.phase:'lobby';
   return h('div',{class:'wrap'},
     h('div',{class:'top'},h('div',{class:'stack',style:'gap:4px'},h('span',{class:'eyebrow'},'Narrator console'),h('h1',{},'Mafia Night')),
-      h('div',{class:'row'},phaseBadge(),h('button',{class:'ghost tiny',onclick:signOut},'Sign out / Switch'))),
+      h('div',{class:'row'},
+        roomCode?h('span',{class:'phase',style:'border-color:var(--brass)'},'Code: ',h('b',{style:'color:var(--brass);letter-spacing:.12em'},roomCode)):null,
+        roomCode?h('button',{class:'ghost tiny',onclick:copyRoomCode},ui.copied?'Copied!':'Copy code'):null,
+        phaseBadge(),
+        h('button',{class:'ghost tiny',onclick:signOut},'Leave room'))),
     stale?h('div',{class:'note'},'Can’t reach the game data yet. It may be out of date.'):null,
     p==='lobby'?hostLobby():h('div',{class:'grid2'},
       h('div',{class:'stack',style:'gap:20px'},p==='night'?hostNight():p==='day'?hostDay():hostOver(),logPanel()),
@@ -230,18 +382,23 @@ function hostLobby(){
   return h('div',{class:'grid2'},
     h('div',{class:'panel'},
       h('div',{class:'row',style:'justify-content:space-between'},h('h2',{},'At the table'),h('span',{class:'phase'},n+' joined')),
+      roomCode?h('div',{class:'step',style:'align-items:center;grid-template-columns:minmax(0,1fr) auto'},
+        h('div',{class:'stack',style:'gap:2px'},
+          h('span',{class:'eyebrow'},'Share this room code'+(peerMode==='online'?' · Live':peerMode==='connecting'?' · Connecting…':'')),
+          h('span',{style:'font-family:var(--mono);font-size:1.75rem;letter-spacing:.18em;color:var(--brass);font-weight:600'},roomCode)),
+        h('button',{class:'primary tiny',onclick:copyRoomCode},ui.copied?'Copied!':'Copy')):null,
       n?h('div',{class:'tablewrap'},h('table',{},h('tbody',{},ids.map((id,i)=>h('tr',{},
         h('td',{style:'font-family:var(--mono);color:var(--muted);width:30px'},i+1),
         h('td',{class:'nm'},lobby[id].name||'Someone'),
         h('td',{style:'text-align:right'},h('button',{class:'tiny ghost',disabled:ui.busy,onclick:()=>act(()=>db.doc('lobby/'+id).delete())},'Remove'))))))):
-        h('p',{class:'muted'},'No one has joined yet. Players open this page and enter their name, or add them below.'),
+        h('p',{class:'muted'},'Waiting for players. Share the 5-character code above so they can join, or add them below.'),
       h('form',{class:'row',onsubmit:e=>{e.preventDefault();const nm=ui.hostAddDraft.trim().slice(0,24);if(!nm)return;const pid='p_'+Date.now().toString(36)+Math.random().toString(36).slice(2,6);ui.hostAddDraft='';act(()=>db.doc('lobby/'+pid).set({name:nm,joinedAt:Date.now()}));}},
         h('input',{id:'hostAddIn',type:'text',placeholder:'Add player name',maxlength:'24',value:ui.hostAddDraft,style:'flex:1',oninput:e=>{ui.hostAddDraft=e.target.value;}}),
         h('button',{type:'submit',disabled:ui.busy},'Add')),
       h('div',{class:'note'},h('ol',{class:'how'},
-        h('li',{},'Each player opens this page and enters their name — no login required.'),
-        h('li',{},'Or type player names directly above to set up the table.'),
-        h('li',{},'Only the Narrator console sees everyone’s role.')))
+        h('li',{},'Share the 5-character room code with your players.'),
+        h('li',{},'Players choose “Join a game”, enter their name and the code.'),
+        h('li',{},'Only you, the Host, can change game settings and see everyone’s role.')))
     ),
     h('div',{class:'panel'},
       h('h2',{},'Deal the roles'),
@@ -371,16 +528,6 @@ function godView(){
 
 /* ---------- PORTAL ---------- */
 function portalView(){
-  const inProgress = S && S.players && Object.keys(S.players).length > 0 && S.phase !== 'lobby' && S.phase !== 'over';
-  const ids = lobbyIds(), n = ids.length, st = ui.setup;
-  const mafia = st.mafia ?? Math.max(1, Math.floor(n / 4));
-  const specials = mafia + (st.doctor ? 1 : 0) + (st.detective ? 1 : 0);
-  const town = n - mafia;
-  let problem = '';
-  if(n < 4) problem = 'Add at least 4 players to start the game.';
-  else if(specials > n) problem = 'More special roles than players.';
-  else if(mafia >= town) problem = 'The Mafia must be outnumbered by Town at the start.';
-
   return h('div',{class:'wrap narrow'},
     h('div',{class:'top'},
       h('div',{class:'stack',style:'gap:4px'},
@@ -389,122 +536,39 @@ function portalView(){
       ),
       phaseBadge()
     ),
-    stale ? h('div',{class:'note'},'Can’t reach the game data yet. It may be out of date.') : null,
-    
-    inProgress ? h('div',{class:'panel'},
-      h('div',{class:'stack',style:'gap:4px'},
-        h('span',{class:'eyebrow',style:'color:var(--brass)'},'Game In Progress'),
-        h('h2',{},(S.phase === 'night' ? 'Night ' : 'Day ') + S.round)
-      ),
-      h('p',{class:'muted'},'A game is currently running! Select your name to view your role and actions:'),
-      h('div',{class:'targets',style:'margin-top:6px'},
-        (S.order || []).map(id => h('button',{
-          class:'target',
-          onclick: () => selectPlayer(id)
-        },
-          h('span',{},nameOf(id)),
-          h('small',{},alive(id) ? 'Alive' : 'Dead')
-        ))
-      ),
-      h('div',{class:'row',style:'margin-top:10px;justify-content:space-between;align-items:center'},
-        h('span',{class:'small muted'},'Are you narrating?'),
-        h('button',{
-          class:'tiny ghost',
-          style:'border:1px solid var(--brass);color:var(--brass)',
-          onclick: selectHost
-        },'Open Narrator Console')
-      )
-    ) : null,
-
     h('div',{class:'panel'},
       h('div',{class:'stack',style:'gap:4px'},
-        h('h2',{},'Sign-In Portal'),
-        h('p',{class:'muted'},'No login or password needed. Simply add player names to start the game.')
+        h('span',{class:'eyebrow',style:'color:var(--brass)'},'Option 1'),
+        h('h2',{},'Host a game')
       ),
-      h('form',{class:'row',style:'gap:8px',onsubmit:e=>{
-        e.preventDefault();
-        const nm = ui.nameDraft.trim().slice(0, 24);
-        if(!nm) return;
-        const pid = 'p_' + Date.now().toString(36) + Math.random().toString(36).slice(2, 6);
-        ui.nameDraft = '';
-        act(async () => {
-          await db.doc('lobby/' + pid).set({ name: nm, joinedAt: Date.now() });
-          if(!sessionStorage.getItem('mafia_me')) {
-            sessionStorage.setItem('mafia_me', pid);
-          }
-        });
-      }},
-        h('input',{
-          id:'portalNameIn',
-          type:'text',
-          placeholder:'Enter player name (e.g. Vito, Sofia…)',
-          maxlength:'24',
-          autofocus:true,
-          value:ui.nameDraft,
-          style:'flex:1',
-          oninput:e=>{ui.nameDraft=e.target.value;}
-        }),
-        h('button',{class:'primary',type:'submit',disabled:ui.busy},'+ Add Player')
-      ),
-      n ? h('div',{class:'stack',style:'gap:8px;margin-top:4px'},
-        h('div',{class:'row',style:'justify-content:space-between;align-items:center'},
-          h('span',{class:'eyebrow'},'At the table (' + n + ')'),
-          h('button',{class:'tiny ghost danger',style:'font-size:.75rem',disabled:ui.busy,onclick:()=>act(clearLobby)},'Clear all')
-        ),
-        h('div',{class:'targets'},
-          ids.map((id, i) => h('div',{class:'target on',style:'flex-direction:row;justify-content:space-between;align-items:center;padding:8px 12px'},
-            h('div',{class:'stack',style:'gap:0'},
-              h('span',{},lobby[id].name || 'Someone'),
-              h('small',{},'Player ' + (i + 1))
-            ),
-            h('button',{
-              class:'tiny ghost danger',
-              style:'padding:2px 6px;margin:0',
-              disabled:ui.busy,
-              title:'Remove player',
-              onclick:()=>act(()=>db.doc('lobby/'+id).delete())
-            },'✕')
-          ))
-        )
-      ) : h('div',{class:'row',style:'justify-content:space-between;align-items:center'},
-        h('p',{class:'small muted'},'No players added yet. Add names above to get started.'),
-        h('button',{class:'tiny ghost',disabled:ui.busy,onclick:()=>act(quickAddPlayers)},'+ Add 4 sample players')
+      h('p',{class:'muted'},'Generate a random 5-character room code to share with players. Only the Host can change game settings.'),
+      h('div',{class:'row'},
+        h('button',{class:'primary',disabled:ui.busy,onclick:()=>act(hostNewGame)},'Host a Game')
       )
     ),
-
-    !inProgress ? h('div',{class:'panel'},
-      h('h3',{},'Game Setup'),
-      h('div',{class:'row',style:'gap:18px'},
-        h('div',{class:'field'},h('label',{for:'portalMafiaN',class:'eyebrow'},'Mafia'),
-          h('input',{id:'portalMafiaN',type:'number',min:'1',max:'10',value:String(mafia),oninput:e=>{const v=parseInt(e.target.value,10);st.mafia=isNaN(v)?null:Math.max(1,v);render();}})),
-        h('div',{class:'stack',style:'gap:6px'},
-          h('label',{class:'chk'},h('input',{id:'portalDocChk',type:'checkbox',checked:st.doctor,onchange:e=>{st.doctor=e.target.checked;render();}}),'Doctor'),
-          h('label',{class:'chk'},h('input',{id:'portalDetChk',type:'checkbox',checked:st.detective,onchange:e=>{st.detective=e.target.checked;render();}}),'Detective'))),
-      h('label',{class:'chk'},h('input',{id:'portalRevChk',type:'checkbox',checked:st.reveal,onchange:e=>{st.reveal=e.target.checked;render();}}),'Reveal roles when eliminated'),
-      h('div',{class:'field'},h('label',{for:'portalMins',class:'eyebrow'},'Discussion timer'),
-        h('select',{id:'portalMins',onchange:e=>{st.minutes=+e.target.value;}},[2,3,4,5,7,10].map(m=>h('option',{value:String(m),selected:m===st.minutes},m+' minutes')))),
-      n >= 4 ? h('p',{class:'small muted'},`${mafia} Mafia vs ${town} Town` + (st.doctor ? ' (incl. Doctor)' : '') + (st.detective ? (st.doctor ? ' and Detective' : ' (incl. Detective)') : '')) : null,
-      problem ? h('p',{class:'small',style:'color:var(--mafia)'},problem) : null,
-      h('button',{
-        class:'primary',
-        style:'padding:12px 18px;font-size:1.1rem;font-weight:700',
-        disabled:!!problem || ui.busy,
-        onclick:()=>act(async()=>{
-          selectHost();
-          await startGame(ids, mafia);
-        })
-      },'Deal roles & Start Game')
-    ) : null,
-
     h('div',{class:'panel'},
-      h('h3',{},'Playing across multiple phones / tabs?'),
-      h('p',{class:'small muted'},'Open this file on each phone or tab. Each person can enter their name in the portal to take their seat.'),
-      h('div',{class:'row',style:'gap:8px'},
-        sessionStorage.getItem('mafia_me') && lobby[sessionStorage.getItem('mafia_me')] ? h('button',{
-          class:'ghost tiny',
-          onclick: () => selectPlayer(sessionStorage.getItem('mafia_me'))
-        },'View as ' + lobby[sessionStorage.getItem('mafia_me')].name) : null,
-        h('button',{class:'ghost tiny',onclick:selectHost},'Open Narrator Console')
+      h('div',{class:'stack',style:'gap:4px'},
+        h('span',{class:'eyebrow',style:'color:var(--detective)'},'Option 2'),
+        h('h2',{},'Join a game')
+      ),
+      h('p',{class:'muted'},'Enter your name and the 5-character code from the Host.'),
+      h('form',{class:'stack',style:'gap:10px',onsubmit:e=>{
+        e.preventDefault();
+        const nm=ui.nameDraft.trim().slice(0,24);
+        const cd=ui.codeDraft.trim().toUpperCase().replace(/[^A-Z0-9]/g,'').slice(0,5);
+        if(!nm){ui.err='Please enter your name.';render();return;}
+        if(cd.length!==5){ui.err='Please enter the 5-character room code.';render();return;}
+        act(()=>joinWithCode(nm,cd));
+      }},
+        h('div',{class:'field'},
+          h('label',{for:'joinNameIn',class:'eyebrow'},'Your name'),
+          h('input',{id:'joinNameIn',type:'text',placeholder:'e.g. Vito, Sofia…',maxlength:'24',autofocus:true,value:ui.nameDraft,oninput:e=>{ui.nameDraft=e.target.value;}})
+        ),
+        h('div',{class:'field'},
+          h('label',{for:'joinCodeIn',class:'eyebrow'},'5-character room code'),
+          h('input',{id:'joinCodeIn',type:'text',placeholder:'e.g. K7M2P',maxlength:'5',value:ui.codeDraft,style:'font-family:var(--mono);letter-spacing:.18em;text-transform:uppercase',oninput:e=>{ui.codeDraft=e.target.value.toUpperCase().replace(/[^A-Z0-9]/g,'').slice(0,5);}})
+        ),
+        h('button',{class:'primary',type:'submit',disabled:ui.busy},ui.busy?'Joining…':'Join Game')
       )
     )
   );
@@ -515,7 +579,7 @@ function playerView(){
   const joined=!!(me&&lobby[me]);
   const inGame=!!(S&&S.players&&me&&S.players[me]&&S.phase!=='lobby');
   const head=h('div',{class:'top'},h('div',{class:'stack',style:'gap:4px'},h('span',{class:'eyebrow'},joined||inGame?'Playing as '+(inGame?S.players[me].name:lobby[me].name):'Player'),h('h1',{},'Mafia Night')),
-    h('div',{class:'row'},phaseBadge(),h('button',{class:'ghost tiny',onclick:signOut},'Sign out / Switch')));
+    h('div',{class:'row'},roomCode?h('span',{class:'phase'},'Code: ',roomCode):null,phaseBadge(),h('button',{class:'ghost tiny',onclick:signOut},'Leave room')));
   const body=[];
   if(stale)body.push(h('div',{class:'note'},'Can’t reach the game yet. It may be out of date.'));
   if(inGame){body.push(roleCard(),phasePanel(),logPanel());}
@@ -575,10 +639,21 @@ function phasePanel(){
 }
 
 
-let roleUnsubs=[];
+let baseUnsubs=[], roleUnsubs=[];
+function attachBaseListeners(){
+  baseUnsubs.forEach(u=>typeof u==='function'&&u());baseUnsubs=[];
+  S=null;lobby={};votes={};loaded=false;stale=false;
+  if(!db)return;
+  baseUnsubs.push(
+    db.doc('game/state').onSnapshot(s=>{S=s.exists?s.data():null;if(S&&S.phase!=='lobby'&&S.gameId!==(render.g)){render.g=S.gameId;ui.showRole=false;}loaded=true;stale=false;render();},()=>{render();}),
+    db.collection('lobby').onSnapshot(q=>{lobby={};q.docs.forEach(d=>lobby[d.id]=d.data());render();},()=>{render();}),
+    db.collection('votes').onSnapshot(q=>{votes={};q.docs.forEach(d=>votes[d.id]=d.data());render();},()=>{render();})
+  );
+}
 function attachRoleListeners(){
   roleUnsubs.forEach(u=>typeof u==='function'&&u());roleUnsubs=[];
   secrets={};acts={};mySecret=null;myAct=null;
+  if(!db)return;
   if(isHost){
     roleUnsubs.push(
       db.collection('secret').onSnapshot(q=>{secrets={};q.docs.forEach(d=>secrets[d.id]=d.data());render();},()=>{render();}),
@@ -592,67 +667,59 @@ function attachRoleListeners(){
   }
 }
 
-async function signInAsPlayer(name){
+async function hostNewGame(){
+  const code=genCode();
+  roomCode=code;isHost=true;me=null;
+  sessionStorage.setItem('mafia_room',code);
+  sessionStorage.setItem('mafia_host','1');
+  sessionStorage.removeItem('mafia_me');
+  db=createRoomDb(code,true);
+  attachBaseListeners();
+  attachRoleListeners();
+  render();
+}
+async function joinWithCode(name,code){
   const id=sessionStorage.getItem('mafia_me')||('p_'+Date.now().toString(36)+Math.random().toString(36).slice(2,6));
+  const candidateDb=createRoomDb(code,false);
+  await candidateDb.connectPlayer(id);
+  roomCode=code;me=id;isHost=false;ui.nameDraft=name;ui.codeDraft=code;
+  sessionStorage.setItem('mafia_room',code);
   sessionStorage.setItem('mafia_me',id);
+  sessionStorage.setItem('mafia_name',name);
   sessionStorage.removeItem('mafia_host');
-  me=id;isHost=false;ui.nameDraft=name;
+  db=candidateDb;
+  attachBaseListeners();
   attachRoleListeners();
   await db.doc('lobby/'+me).set({name,joinedAt:Date.now()});
 }
-function signInAsHost(){
-  sessionStorage.setItem('mafia_host','1');
-  sessionStorage.removeItem('mafia_me');
-  me=null;isHost=true;
-  attachRoleListeners();
-  render();
-}
-function selectPlayer(id){
-  sessionStorage.setItem('mafia_me',id);
-  sessionStorage.removeItem('mafia_host');
-  me=id;isHost=false;ui.showRole=false;
-  attachRoleListeners();
-  render();
-}
-const selectHost = signInAsHost;
-async function clearLobby(){
-  const ids=lobbyIds();
-  for(const id of ids){await db.doc('lobby/'+id).delete();}
-}
-async function quickAddPlayers(){
-  const defaults=['Alex','Bella','Chris','Diana'];
-  for(const nm of defaults){
-    const pid='p_'+Date.now().toString(36)+Math.random().toString(36).slice(2,6);
-    await db.doc('lobby/'+pid).set({name:nm,joinedAt:Date.now()});
-  }
-}
 function signOut(){
+  destroyRoomNet();
+  baseUnsubs.forEach(u=>typeof u==='function'&&u());baseUnsubs=[];
+  roleUnsubs.forEach(u=>typeof u==='function'&&u());roleUnsubs=[];
+  sessionStorage.removeItem('mafia_room');
   sessionStorage.removeItem('mafia_me');
   sessionStorage.removeItem('mafia_host');
-  me=null;isHost=false;ui.showRole=false;
-  attachRoleListeners();
+  sessionStorage.removeItem('mafia_name');
+  db=null;S=null;lobby={};votes={};secrets={};acts={};mySecret=null;myAct=null;
+  roomCode='';me=null;isHost=false;ui.showRole=false;
   render();
 }
 
 /* ---------- boot ---------- */
 (async()=>{
-  try{
-    if(window.claude){
-      const cDb=await window.claude.use('db');
-      if(cDb){db=cDb;user=await window.claude.use('user');isLocalDb=false;}
-    }
-  }catch(_){}
-  me=user?await user.id():(sessionStorage.getItem('mafia_me')||null);
-  isHost=user?await user.isOwner():(sessionStorage.getItem('mafia_host')==='1');
-  const timer=setTimeout(()=>{if(!loaded){stale=true;render();}},10000);
-  const done=()=>{if(!loaded){loaded=true;clearTimeout(timer);}stale=false;};
-  const err=()=>{done();render();};
-  db.doc('game/state').onSnapshot(s=>{S=s.exists?s.data():null;if(S&&S.phase!=='lobby'&&S.gameId!==(render.g)){render.g=S.gameId;ui.showRole=false;}if(!s.metadata.fromCache)done();render();},err);
-  db.collection('lobby').onSnapshot(q=>{lobby={};q.docs.forEach(d=>lobby[d.id]=d.data());render();},err);
-  db.collection('votes').onSnapshot(q=>{votes={};q.docs.forEach(d=>votes[d.id]=d.data());render();},err);
-  attachRoleListeners();
-  if(!isHost&&me&&user){
-    try{const nm=await user.name();if(nm&&!ui.nameDraft){ui.nameDraft=nm.split(' ')[0];render();}}catch(_){}
+  const savedRoom=sessionStorage.getItem('mafia_room');
+  const savedHost=sessionStorage.getItem('mafia_host')==='1';
+  const savedMe=sessionStorage.getItem('mafia_me');
+  const savedName=sessionStorage.getItem('mafia_name')||'';
+  if(savedRoom&&savedHost){
+    roomCode=savedRoom;isHost=true;me=null;
+    db=createRoomDb(savedRoom,true);
+    attachBaseListeners();attachRoleListeners();
+  }else if(savedRoom&&savedMe){
+    roomCode=savedRoom;me=savedMe;isHost=false;ui.nameDraft=savedName;ui.codeDraft=savedRoom;
+    db=createRoomDb(savedRoom,false);
+    try{await db.connectPlayer(savedMe);attachBaseListeners();attachRoleListeners();}
+    catch(_){signOut();return;}
   }
   render();
 })();
