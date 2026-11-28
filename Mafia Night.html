@@ -3,7 +3,7 @@
 <meta name="claude:viewport-fit-sides" content="cover">
 <link rel="preconnect" href="https://fonts.googleapis.com">
 <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Big+Shoulders+Display:wght@600;800&family=IBM+Plex+Sans:wght@400;500;600&family=IBM+Plex+Mono:wght@500&display=swap">
-<script src="https://unpkg.com/peerjs@1.5.4/dist/peerjs.min.js"></script>
+<script src="https://unpkg.com/mqtt@5.10.1/dist/mqtt.min.js"></script>
 <style>
 /* Layout: a single "card table" column for players; host gets a two-pane console (controls | god view). Committed dark look: it's played at night. */
 :root{
@@ -95,6 +95,7 @@ const ROLES = {
   villager:{name:'Townsperson', team:'town', blurb:'You have no night power. Read the room, find the Mafia and vote them out.', act:'Who do you suspect?'}
 };
 const app = document.getElementById('app');
+const MAX_PLAYERS = 20;
 let db=null, user=null, me=null, isHost=false, roomCode='', peerMode='';
 let S=null, loaded=false, stale=false;
 let lobby={}, votes={}, secrets={}, acts={}, mySecret=null, myAct=null;
@@ -106,26 +107,64 @@ function h(t,a,...c){const e=document.createElement(t);for(const[k,v]of Object.e
 const clone=o=>(o===undefined||o===null)?o:JSON.parse(JSON.stringify(o));
 function genCode(){const ch='ABCDEFGHJKLMNPQRSTUVWXYZ23456789';let s='';for(let i=0;i<5;i++)s+=ch[Math.floor(Math.random()*ch.length)];return s;}
 
-/* ---------- room db (PeerJS cross-device + localStorage same-browser) ---------- */
-let activePeer=null, activeConns=new Map(), playerConn=null, roomCleanup=null;
+/* ---------- room db (MQTT over WSS cross-device + localStorage same-browser) ---------- */
+const MQTT_BROKERS=['wss://broker.emqx.io:8084/mqtt','wss://broker.hivemq.com:8884/mqtt'];
+const TOPIC_PFX='mafia-night-ph0enix/';
+let mqttClient=null, roomCleanup=null, isMqttOpen=false;
 function destroyRoomNet(){
   if(roomCleanup){try{roomCleanup();}catch(_){}roomCleanup=null;}
-  activeConns.forEach((_,c)=>{try{c.close();}catch(_){}});
-  activeConns.clear();
-  if(playerConn){try{playerConn.close();}catch(_){}playerConn=null;}
-  if(activePeer){try{activePeer.destroy();}catch(_){}activePeer=null;}
-  peerMode='';
+  if(mqttClient){try{mqttClient.end(true);}catch(_){}mqttClient=null;}
+  isMqttOpen=false;peerMode='';
+}
+
+function connectMqtt(onMsg){
+  if(typeof mqtt==='undefined')return Promise.reject(new Error('no-mqtt'));
+  return new Promise((resolve,reject)=>{
+    let idx=0, settled=false;
+    const tryNext=()=>{
+      if(idx>=MQTT_BROKERS.length){
+        if(!settled){settled=true;reject(new Error('Could not connect to relay server.'));}
+        return;
+      }
+      const url=MQTT_BROKERS[idx++];
+      const c=mqtt.connect(url,{
+        clientId:'mn_'+Math.random().toString(36).slice(2,10),
+        clean:true,
+        connectTimeout:4500,
+        reconnectPeriod:3000
+      });
+      let opened=false;
+      const failTimer=setTimeout(()=>{
+        if(!opened){try{c.end(true);}catch(_){}tryNext();}
+      },4500);
+      c.on('connect',()=>{
+        opened=true;clearTimeout(failTimer);
+        mqttClient=c;isMqttOpen=true;
+        if(!settled){settled=true;resolve(c);}
+      });
+      c.on('message',(topic,payload)=>{
+        try{onMsg(topic,JSON.parse(payload.toString()));}catch(_){}
+      });
+      c.on('reconnect',()=>{peerMode='connecting';render();});
+      c.on('offline',()=>{isMqttOpen=false;});
+      c.on('error',()=>{
+        if(!opened){clearTimeout(failTimer);try{c.end(true);}catch(_){}tryNext();}
+      });
+    };
+    tryNext();
+  });
 }
 
 function createRoomDb(code, asHost){
   destroyRoomNet();
   const KEY='mafia_night_room_'+code;
+  const T_BASE=TOPIC_PFX+code+'/';
   const listeners=new Set();
   let bc=null;
   try{bc=new BroadcastChannel(KEY);bc.onmessage=()=>notify();}catch(_){}
   let mem={};
   const read=()=>{
-    if(!asHost&&playerConn&&playerConn.open)return mem;
+    if(!asHost&&isMqttOpen)return mem;
     try{return JSON.parse(localStorage.getItem(KEY)||'{}');}catch(_){return mem;}
   };
   const write=data=>{
@@ -133,69 +172,59 @@ function createRoomDb(code, asHost){
     try{localStorage.setItem(KEY,JSON.stringify(data));}catch(_){}
     if(bc)try{bc.postMessage(1);}catch(_){}
     notify();
-    if(asHost)broadcastAll();
+    if(asHost)publishSync();
   };
   const notify=()=>listeners.forEach(fn=>fn());
   const onStorage=e=>{if(e.key===KEY)notify();};
   window.addEventListener('storage',onStorage);
   roomCleanup=()=>{window.removeEventListener('storage',onStorage);if(bc)try{bc.close();}catch(_){}};
 
-  const syncPayload=(pid)=>{
+  function publishSync(){
+    if(!mqttClient||!mqttClient.connected)return;
     const all=read();
-    return {
-      type:'sync',
+    const pub={
       state:all.game?.state??null,
       lobby:all.lobby||{},
       votes:all.votes||{},
-      secret:pid?(all.secret?.[pid]??null):null,
-      act:pid?(all.acts?.[pid]??null):null
+      ts:Date.now()
     };
-  };
-  function broadcastAll(){
-    activeConns.forEach((pid,conn)=>{
-      if(conn.open)try{conn.send(syncPayload(pid));}catch(_){}
+    mqttClient.publish(T_BASE+'sync',JSON.stringify(pub),{qos:1,retain:true});
+    const secretsObj=all.secret||{};
+    const actsObj=all.acts||{};
+    const pids=new Set([...Object.keys(secretsObj),...Object.keys(actsObj)]);
+    pids.forEach(pid=>{
+      mqttClient.publish(T_BASE+'priv/'+pid,JSON.stringify({
+        secret:secretsObj[pid]??null,
+        act:actsObj[pid]??null
+      }),{qos:1,retain:true});
     });
   }
+
   if(asHost){
     const existing=read();
     if(!existing._meta){existing._meta={createdAt:Date.now()};write(existing);}
-    if(typeof Peer!=='undefined'){
-      peerMode='connecting';
-      const startHostPeer=(tryCode)=>{
-        const p=new Peer('mn-'+tryCode);
-        activePeer=p;
-        p.on('open',()=>{peerMode='online';render();});
-        p.on('disconnected',()=>{try{p.reconnect();}catch(_){}});
-        p.on('error',err=>{
-          if(err&&err.type==='unavailable-id'&&!Object.keys(read().lobby||{}).length&&!S){
-            try{p.destroy();}catch(_){}
-            const next=genCode();roomCode=next;sessionStorage.setItem('mafia_room',next);
-            startHostPeer(next);return;
-          }
-          peerMode='local';render();
-        });
-        p.on('connection',conn=>{
-          activeConns.set(conn,null);
-          conn.on('data',msg=>{
-            if(!msg||typeof msg!=='object')return;
-            if(msg.type==='hello'&&msg.me){
-              activeConns.set(conn,msg.me);
-              try{conn.send(syncPayload(msg.me));}catch(_){}
-            }else if(msg.type==='write'){
-              const pid=activeConns.get(conn);
-              if(!pid||msg.id!==pid)return;
-              if(!['lobby','acts','votes'].includes(msg.col))return;
-              const all=read();all[msg.col]=all[msg.col]||{};
-              if(msg.op==='set')all[msg.col][pid]=clone(msg.data);
-              else if(msg.op==='delete')delete all[msg.col][pid];
-              write(all);
-            }
-          });
-          conn.on('close',()=>activeConns.delete(conn));
-        });
-      };
-      startHostPeer(code);
-    }else{peerMode='local';}
+    peerMode='connecting';
+    connectMqtt((topic,msg)=>{
+      if(topic!==T_BASE+'in'||!msg||typeof msg!=='object')return;
+      if(msg.type==='hello'){publishSync();return;}
+      if(msg.type==='write'){
+        const pid=msg.id;
+        if(!pid||!['lobby','acts','votes'].includes(msg.col))return;
+        const all=read();all[msg.col]=all[msg.col]||{};
+        if(msg.op==='set'){
+          if(msg.col==='lobby'&&!(pid in all.lobby)&&Object.keys(all.lobby).length>=MAX_PLAYERS)return;
+          all[msg.col][pid]=clone(msg.data);
+        }else if(msg.op==='delete')delete all[msg.col][pid];
+        write(all);
+      }
+    }).then(c=>{
+      peerMode='online';
+      c.subscribe(T_BASE+'in',{qos:1});
+      publishSync();
+      render();
+    }).catch(()=>{
+      peerMode='local';render();
+    });
   }
 
   return {
@@ -205,42 +234,38 @@ function createRoomDb(code, asHost){
           if(localStorage.getItem(KEY)){peerMode='local';notify();resolve();return true;}
           return false;
         };
-        if(typeof Peer==='undefined'){
-          if(!tryLocal())reject(new Error('Room '+code+' not found. Check the code and make sure the Host has the game open.'));
-          return;
-        }
         let settled=false;
-        const p=new Peer();
-        activePeer=p;
         const timer=setTimeout(()=>{
           if(settled)return;settled=true;
-          if(!tryLocal())reject(new Error('Could not reach room '+code+'. Check the 5-character code and make sure the Host is online.'));
-        },6500);
-        p.on('open',()=>{
-          const conn=p.connect('mn-'+code,{reliable:true});
-          playerConn=conn;
-          conn.on('open',()=>{
-            peerMode='online';
-            conn.send({type:'hello',me:pid});
-          });
-          conn.on('data',msg=>{
-            if(!msg||msg.type!=='sync')return;
+          if(!tryLocal())reject(new Error('Could not reach room '+code+'. Check the 5-character code and make sure the Host has the game open.'));
+        },7000);
+
+        connectMqtt((topic,msg)=>{
+          if(topic===T_BASE+'sync'&&msg&&typeof msg==='object'){
             mem={
+              ...mem,
               game:msg.state?{state:msg.state}:{},
               lobby:msg.lobby||{},
-              votes:msg.votes||{},
+              votes:msg.votes||{}
+            };
+            notify();
+            if(!settled){settled=true;clearTimeout(timer);resolve();}
+          }else if(topic===T_BASE+'priv/'+pid&&msg&&typeof msg==='object'){
+            mem={
+              ...mem,
               secret:msg.secret?{[pid]:msg.secret}:{},
               acts:msg.act?{[pid]:msg.act}:{}
             };
             notify();
-            if(!settled){settled=true;clearTimeout(timer);resolve();}
-          });
-          conn.on('close',()=>{if(!settled){settled=true;clearTimeout(timer);if(!tryLocal())reject(new Error('Disconnected from Host.'));}});
-          conn.on('error',()=>{if(!settled){settled=true;clearTimeout(timer);if(!tryLocal())reject(new Error('Room '+code+' not found.'));}});
-        });
-        p.on('error',()=>{
+          }
+        }).then(c=>{
+          peerMode='online';
+          c.subscribe(T_BASE+'sync',{qos:1});
+          c.subscribe(T_BASE+'priv/'+pid,{qos:1});
+          c.publish(T_BASE+'in',JSON.stringify({type:'hello',me:pid}),{qos:1});
+        }).catch(()=>{
           if(settled)return;settled=true;clearTimeout(timer);
-          if(!tryLocal())reject(new Error('Room '+code+' not found. Check the 5-character code.'));
+          if(!tryLocal())reject(new Error('Room '+code+' not found. Check the 5-character code and make sure the Host has the game open.'));
         });
       });
     },
@@ -254,8 +279,8 @@ function createRoomDb(code, asHost){
       };
       return {
         async set(val){
-          if(!asHost&&playerConn&&playerConn.open){
-            playerConn.send({type:'write',col,id,op:'set',data:clone(val)});
+          if(!asHost&&mqttClient&&mqttClient.connected){
+            mqttClient.publish(T_BASE+'in',JSON.stringify({type:'write',col,id,op:'set',data:clone(val)}),{qos:1});
             mem[col]=mem[col]||{};mem[col][id]=clone(val);notify();return;
           }
           const all=read();all[col]=all[col]||{};all[col][id]=clone(val);write(all);
@@ -264,8 +289,8 @@ function createRoomDb(code, asHost){
           const all=read();all[col]=all[col]||{};all[col][id]={...(all[col][id]||{}),...clone(patch)};write(all);
         },
         async delete(){
-          if(!asHost&&playerConn&&playerConn.open){
-            playerConn.send({type:'write',col,id,op:'delete'});
+          if(!asHost&&mqttClient&&mqttClient.connected){
+            mqttClient.publish(T_BASE+'in',JSON.stringify({type:'write',col,id,op:'delete'}),{qos:1});
             if(mem[col])delete mem[col][id];notify();return;
           }
           const all=read();if(all[col]){delete all[col][id];write(all);}
@@ -377,11 +402,12 @@ function hostLobby(){
   const town=n-mafia;
   let problem='';
   if(n<4)problem='You need at least 4 players to start.';
+  else if(n>MAX_PLAYERS)problem='Maximum '+MAX_PLAYERS+' players allowed.';
   else if(specials>n)problem='More special roles than players.';
   else if(mafia>=town)problem='The Mafia must be outnumbered by the Town at the start.';
   return h('div',{class:'grid2'},
     h('div',{class:'panel'},
-      h('div',{class:'row',style:'justify-content:space-between'},h('h2',{},'At the table'),h('span',{class:'phase'},n+' joined')),
+      h('div',{class:'row',style:'justify-content:space-between'},h('h2',{},'At the table'),h('span',{class:'phase'},n+' / '+MAX_PLAYERS+' joined')),
       roomCode?h('div',{class:'step',style:'align-items:center;grid-template-columns:minmax(0,1fr) auto'},
         h('div',{class:'stack',style:'gap:2px'},
           h('span',{class:'eyebrow'},'Share this room code'+(peerMode==='online'?' · Live':peerMode==='connecting'?' · Connecting…':'')),
@@ -392,9 +418,9 @@ function hostLobby(){
         h('td',{class:'nm'},lobby[id].name||'Someone'),
         h('td',{style:'text-align:right'},h('button',{class:'tiny ghost',disabled:ui.busy,onclick:()=>act(()=>db.doc('lobby/'+id).delete())},'Remove'))))))):
         h('p',{class:'muted'},'Waiting for players. Share the 5-character code above so they can join, or add them below.'),
-      h('form',{class:'row',onsubmit:e=>{e.preventDefault();const nm=ui.hostAddDraft.trim().slice(0,24);if(!nm)return;const pid='p_'+Date.now().toString(36)+Math.random().toString(36).slice(2,6);ui.hostAddDraft='';act(()=>db.doc('lobby/'+pid).set({name:nm,joinedAt:Date.now()}));}},
-        h('input',{id:'hostAddIn',type:'text',placeholder:'Add player name',maxlength:'24',value:ui.hostAddDraft,style:'flex:1',oninput:e=>{ui.hostAddDraft=e.target.value;}}),
-        h('button',{type:'submit',disabled:ui.busy},'Add')),
+      h('form',{class:'row',onsubmit:e=>{e.preventDefault();if(lobbyIds().length>=MAX_PLAYERS){ui.err='Room is full (max '+MAX_PLAYERS+' players).';render();return;}const nm=ui.hostAddDraft.trim().slice(0,24);if(!nm)return;const pid='p_'+Date.now().toString(36)+Math.random().toString(36).slice(2,6);ui.hostAddDraft='';act(()=>db.doc('lobby/'+pid).set({name:nm,joinedAt:Date.now()}));}},
+        h('input',{id:'hostAddIn',type:'text',placeholder:n>=MAX_PLAYERS?'Room full (max '+MAX_PLAYERS+')':'Add player name',maxlength:'24',disabled:n>=MAX_PLAYERS,value:ui.hostAddDraft,style:'flex:1',oninput:e=>{ui.hostAddDraft=e.target.value;}}),
+        h('button',{type:'submit',disabled:ui.busy||n>=MAX_PLAYERS},'Add')),
       h('div',{class:'note'},h('ol',{class:'how'},
         h('li',{},'Share the 5-character room code with your players.'),
         h('li',{},'Players choose “Join a game”, enter their name and the code.'),
@@ -682,6 +708,13 @@ async function joinWithCode(name,code){
   const id=sessionStorage.getItem('mafia_me')||('p_'+Date.now().toString(36)+Math.random().toString(36).slice(2,6));
   const candidateDb=createRoomDb(code,false);
   await candidateDb.connectPlayer(id);
+  let curLobby={};
+  const unsub=candidateDb.collection('lobby').onSnapshot(q=>{curLobby={};q.docs.forEach(d=>curLobby[d.id]=d.data());});
+  if(typeof unsub==='function')unsub();
+  if(!(id in curLobby)&&Object.keys(curLobby).length>=MAX_PLAYERS){
+    destroyRoomNet();
+    throw new Error('Room is full (max '+MAX_PLAYERS+' players).');
+  }
   roomCode=code;me=id;isHost=false;ui.nameDraft=name;ui.codeDraft=code;
   sessionStorage.setItem('mafia_room',code);
   sessionStorage.setItem('mafia_me',id);
