@@ -98,7 +98,7 @@ const app = document.getElementById('app');
 const MAX_PLAYERS = 20;
 let db=null, user=null, me=null, isHost=false, roomCode='', peerMode='';
 let S=null, loaded=false, stale=false;
-let lobby={}, votes={}, secrets={}, acts={}, mySecret=null, myAct=null;
+let lobby={}, votes={}, secrets={}, acts={}, mySecret=null, myAct=null, mafiaPicks={};
 const ui={showRole:false, killOverride:'', nameDraft:'', codeDraft:'', hostAddDraft:'', copied:false, busy:false, err:'',
   setup:{mafia:null, doctor:true, detective:true, reveal:true, minutes:5}};
 
@@ -192,10 +192,15 @@ function createRoomDb(code, asHost){
     const secretsObj=all.secret||{};
     const actsObj=all.acts||{};
     const pids=new Set([...Object.keys(secretsObj),...Object.keys(actsObj)]);
+    const mafiaIds=Object.keys(secretsObj).filter(id=>secretsObj[id]?.role==='mafia');
+    const mPicks={};
+    mafiaIds.forEach(mid=>{if(actsObj[mid])mPicks[mid]=actsObj[mid];});
     pids.forEach(pid=>{
+      const isM=secretsObj[pid]?.role==='mafia';
       mqttClient.publish(T_BASE+'priv/'+pid,JSON.stringify({
         secret:secretsObj[pid]??null,
-        act:actsObj[pid]??null
+        act:actsObj[pid]??null,
+        mafiaPicks:isM?mPicks:null
       }),{qos:1,retain:true});
     });
   }
@@ -251,6 +256,7 @@ function createRoomDb(code, asHost){
             notify();
             if(!settled){settled=true;clearTimeout(timer);resolve();}
           }else if(topic===T_BASE+'priv/'+pid&&msg&&typeof msg==='object'){
+            mafiaPicks=msg.mafiaPicks||{};
             mem={
               ...mem,
               secret:msg.secret?{[pid]:msg.secret}:{},
@@ -504,7 +510,8 @@ async function resolveNight(kill,save,det,detT,detSent){
   if(kill&&kill!==save){st.players[kill].alive=false;if(st.settings.reveal)st.players[kill].role=roleOf(kill);
     text=st.players[kill].name+' was killed in the night.'+(st.settings.reveal?' They were '+(roleOf(kill)==='villager'?'a Townsperson':'the '+ROLES[roleOf(kill)].name)+'.':'');}
   else text='Morning comes. Nobody died last night.';
-  st.phase='day';st.voteOpen=false;st.dayDone=false;st.timerEndsAt=null;st.announce=text;
+  const mins=st.settings.minutes||5;
+  st.phase='day';st.voteOpen=true;st.dayDone=false;st.timerEndsAt=Date.now()+mins*60000;st.announce=text;
   st.log.push({round:st.round,text});
   const w=winner(st);if(w)finish(st,w);
   ui.killOverride='';
@@ -526,7 +533,7 @@ function hostDay(){
       h('button',{class:'primary',disabled:ui.busy,onclick:()=>act(beginNight)},'“Night falls” — start Night '+(S.round+1)))
   );
 }
-function eliminate(t){act(async()=>{
+async function doEliminate(t){
   const st=clone(S);let text;
   if(t){st.players[t].alive=false;if(st.settings.reveal)st.players[t].role=roleOf(t);
     text='The town voted out '+st.players[t].name+'.'+(st.settings.reveal?' They were '+(roleOf(t)==='villager'?'a Townsperson':'the '+ROLES[roleOf(t)].name)+'.':'');}
@@ -534,7 +541,8 @@ function eliminate(t){act(async()=>{
   st.dayDone=true;st.voteOpen=false;st.timerEndsAt=null;st.dayResult=text;st.log.push({round:st.round,text});
   const w=winner(st);if(w)finish(st,w);
   await saveState(st);
-});}
+}
+function eliminate(t){act(()=>doEliminate(t));}
 async function beginNight(){const st=clone(S);st.round++;st.phase='night';st.dayDone=false;st.voteOpen=false;st.timerEndsAt=null;st.announce='';st.dayResult='';st.log.push({round:st.round,text:'Night '+st.round+' falls.'});ui.killOverride='';await saveState(st);}
 function hostOver(){
   return h('div',{class:'stack',style:'gap:20px'},
@@ -644,13 +652,38 @@ function phasePanel(){
   if(S.phase==='night'){
     if(!r)return h('div',{class:'panel'},h('p',{class:'muted'},'Waiting for your role…'));
     const mine=myAct&&myAct.gameId===S.gameId&&myAct.round===S.round?myAct.target:null;
+    const detCheck=r==='detective'&&(mySecret.checks||[]).find(c=>c.round===S.round);
     const opts=aliveIds().filter(id=>r==='doctor'?true:r==='mafia'?id!==me&&!(mySecret.team||[]).includes(id):id!==me);
+    const aliveTeam=r==='mafia'?[me,...(mySecret.team||[])].filter(alive):[];
+    const teamPicks={};
+    if(r==='mafia'){
+      aliveTeam.forEach(id=>{
+        const a=id===me?myAct:mafiaPicks[id];
+        if(a&&a.gameId===S.gameId&&a.round===S.round&&alive(a.target))teamPicks[id]=a.target;
+      });
+    }
+    const pickedTargets=Object.values(teamPicks);
+    const allMafiaPicked=aliveTeam.length>0&&aliveTeam.every(id=>teamPicks[id]);
+    const agreedTarget=allMafiaPicked&&new Set(pickedTargets).size===1?pickedTargets[0]:null;
     return h('div',{class:'panel'},h('h2',{},'Night '+S.round),
-      h('p',{class:'muted'},r==='villager'?'Keep your eyes on your own screen. Pick anyone; this only keeps everyone tapping and changes nothing.':'Wait for the Narrator to call your role, then choose. You can change your pick until morning.'),
+      h('p',{class:'muted'},r==='villager'?'Keep your eyes on your own screen. Pick anyone; this only keeps everyone tapping and changes nothing.':detCheck?'Your investigation result for tonight is ready below.':'Wait for the Narrator to call your role, then choose. You can change your pick until morning.'),
+      detCheck?h('div',{class:'note',style:'border-color:var(--detective);color:var(--fg)'},
+        'Result: ',h('b',{},detCheck.name),' is ',h('b',{class:detCheck.mafia?'r-mafia':'r-doctor'},detCheck.mafia?'MAFIA':'innocent'),'.'):null,
+      r==='mafia'&&aliveTeam.length>1?h('div',{class:'note'},
+        h('div',{class:'stack',style:'gap:4px'},
+          h('span',{class:'eyebrow'},'Mafia team picks'),
+          h('span',{class:'small'},aliveTeam.map(id=>(id===me?'You':nameOf(id))+' → '+(teamPicks[id]?nameOf(teamPicks[id]):'waiting…')).join(' · ')),
+          agreedTarget?h('span',{class:'small',style:'color:var(--doctor)'},'Agreed target: '+nameOf(agreedTarget)+' ✓'):
+          pickedTargets.length>1&&new Set(pickedTargets).size>1?h('span',{class:'small',style:'color:var(--mafia)'},'Split vote — tap the same player as your partner(s) to agree.'):null
+        )):null,
       h('h3',{},ROLES[r].act),
-      h('div',{class:'targets'},opts.map(id=>h('button',{class:'target'+(mine===id?' on':''),disabled:ui.busy,'aria-pressed':mine===id?'true':'false',onclick:()=>act(()=>db.doc('acts/'+me).set({gameId:S.gameId,round:S.round,target:id,at:Date.now()}))},
-        h('span',{},nameOf(id)+(id===me?' (you)':'')),h('small',{},mine===id?'Chosen':'Tap to choose')))),
-      mine?h('p',{class:'small muted'},'Locked in: '+nameOf(mine)+'. Close your eyes.'):null);
+      h('div',{class:'targets'},opts.map(id=>{
+        const partnerCount=r==='mafia'?Object.entries(teamPicks).filter(([pid,t])=>pid!==me&&t===id).length:0;
+        return h('button',{class:'target'+(mine===id?' on':''),disabled:ui.busy||!!detCheck,'aria-pressed':mine===id?'true':'false',onclick:()=>act(()=>db.doc('acts/'+me).set({gameId:S.gameId,round:S.round,target:id,at:Date.now()}))},
+          h('span',{},nameOf(id)+(id===me?' (you)':'')),
+          h('small',{},mine===id?'Chosen':partnerCount?partnerCount+' partner'+(partnerCount>1?'s':'')+' picked':detCheck?'Locked':'Tap to choose'));
+      })),
+      mine&&!detCheck?h('p',{class:'small muted'},'Locked in: '+nameOf(mine)+'. Close your eyes.'):null);
   }
   if(S.phase==='day'){
     const vs=now(votes),mine=vs[me]&&vs[me].target;
@@ -666,24 +699,87 @@ function phasePanel(){
 
 
 let baseUnsubs=[], roleUnsubs=[];
+let autoNightKey='', autoVoteKey='', autoNextKey='';
 function attachBaseListeners(){
   baseUnsubs.forEach(u=>typeof u==='function'&&u());baseUnsubs=[];
   S=null;lobby={};votes={};loaded=false;stale=false;
+  autoNightKey='';autoVoteKey='';autoNextKey='';
   if(!db)return;
   baseUnsubs.push(
-    db.doc('game/state').onSnapshot(s=>{S=s.exists?s.data():null;if(S&&S.phase!=='lobby'&&S.gameId!==(render.g)){render.g=S.gameId;ui.showRole=false;}loaded=true;stale=false;render();},()=>{render();}),
+    db.doc('game/state').onSnapshot(s=>{S=s.exists?s.data():null;if(S&&S.phase!=='lobby'&&S.gameId!==(render.g)){render.g=S.gameId;ui.showRole=false;}loaded=true;stale=false;checkAutoProgress();render();},()=>{render();}),
     db.collection('lobby').onSnapshot(q=>{lobby={};q.docs.forEach(d=>lobby[d.id]=d.data());render();},()=>{render();}),
-    db.collection('votes').onSnapshot(q=>{votes={};q.docs.forEach(d=>votes[d.id]=d.data());render();},()=>{render();})
+    db.collection('votes').onSnapshot(q=>{votes={};q.docs.forEach(d=>votes[d.id]=d.data());checkAutoProgress();render();},()=>{render();})
   );
+}
+function maybeAutoSendDetective(){
+  if(!isHost||!S||S.phase!=='night')return;
+  const det=S.order.find(id=>roleOf(id)==='detective');
+  if(!det||!alive(det))return;
+  const an=now(acts), detT=an[det]?.target;
+  const detSent=secrets[det]&&(secrets[det].checks||[]).some(c=>c.round===S.round);
+  if(detT&&alive(detT)&&!detSent)sendDetective(det,detT);
+}
+function checkAutoProgress(){
+  if(!isHost||!S)return;
+  const key=S.gameId+':'+S.round;
+  if(S.phase==='night'&&autoNightKey!==key){
+    const an=now(acts),ids=S.order;
+    const mafiaAlive=ids.filter(id=>roleOf(id)==='mafia'&&alive(id));
+    if(!mafiaAlive.length&&!ids.some(id=>roleOf(id)))return;
+    const mTargets=mafiaAlive.map(m=>an[m]?.target).filter(t=>t&&alive(t));
+    const mafiaAgreed=mafiaAlive.length>0&&mTargets.length===mafiaAlive.length&&new Set(mTargets).size===1;
+    const doc=ids.find(id=>roleOf(id)==='doctor'),det=ids.find(id=>roleOf(id)==='detective');
+    const docDone=!doc||!alive(doc)||(an[doc]?.target&&alive(an[doc].target));
+    const detSent=det&&secrets[det]&&(secrets[det].checks||[]).some(c=>c.round===S.round);
+    const detDone=!det||!alive(det)||detSent;
+    if((mafiaAgreed||ui.killOverride)&&docDone&&detDone){
+      autoNightKey=key;
+      setTimeout(()=>{
+        if(!isHost||!S||S.phase!=='night'||(S.gameId+':'+S.round)!==key)return;
+        const an2=now(acts);
+        const mT2=mafiaAlive.map(m=>an2[m]?.target).filter(t=>t&&alive(t));
+        const mAgreed2=mafiaAlive.length>0&&mT2.length===mafiaAlive.length&&new Set(mT2).size===1?mT2[0]:null;
+        const kill=ui.killOverride==='none'?null:(ui.killOverride||mAgreed2);
+        const save=doc&&alive(doc)&&an2[doc]?an2[doc].target:null;
+        const detT=det&&alive(det)&&an2[det]?an2[det].target:null;
+        const detS=det&&secrets[det]&&(secrets[det].checks||[]).some(c=>c.round===S.round);
+        if(!kill&&ui.killOverride!=='none'&&!mAgreed2){autoNightKey='';return;}
+        resolveNight(kill,save,det,detT,detS).catch(()=>{autoNightKey='';});
+      },1200);
+    }
+  }else if(S.phase==='day'&&S.voteOpen&&!S.dayDone&&autoVoteKey!==key){
+    const vs=now(votes),voters=aliveIds();
+    const allIn=voters.length>0&&voters.every(v=>vs[v]&&(vs[v].target==='skip'||alive(vs[v].target)));
+    if(allIn){
+      autoVoteKey=key;
+      setTimeout(()=>{
+        if(!isHost||!S||S.phase!=='day'||!S.voteOpen||S.dayDone||(S.gameId+':'+S.round)!==key)return;
+        const vs2=now(votes),voters2=aliveIds();
+        if(!voters2.every(v=>vs2[v]&&(vs2[v].target==='skip'||alive(vs2[v].target)))){autoVoteKey='';return;}
+        const counts={};
+        for(const v of voters2){const t=vs2[v].target;counts[t]=(counts[t]||0)+1;}
+        const need=Math.floor(voters2.length/2)+1;
+        const top=Object.entries(counts).sort((a,b)=>b[1]-a[1])[0];
+        const target=top&&top[0]!=='skip'&&top[1]>=need?top[0]:null;
+        doEliminate(target).catch(()=>{autoVoteKey='';});
+      },900);
+    }
+  }else if(S.phase==='day'&&S.dayDone&&autoNextKey!==key){
+    autoNextKey=key;
+    setTimeout(()=>{
+      if(!isHost||!S||S.phase!=='day'||!S.dayDone||(S.gameId+':'+S.round)!==key)return;
+      beginNight().catch(()=>{autoNextKey='';});
+    },3500);
+  }
 }
 function attachRoleListeners(){
   roleUnsubs.forEach(u=>typeof u==='function'&&u());roleUnsubs=[];
-  secrets={};acts={};mySecret=null;myAct=null;
+  secrets={};acts={};mySecret=null;myAct=null;mafiaPicks={};
   if(!db)return;
   if(isHost){
     roleUnsubs.push(
-      db.collection('secret').onSnapshot(q=>{secrets={};q.docs.forEach(d=>secrets[d.id]=d.data());render();},()=>{render();}),
-      db.collection('acts').onSnapshot(q=>{acts={};q.docs.forEach(d=>acts[d.id]=d.data());render();},()=>{render();})
+      db.collection('secret').onSnapshot(q=>{secrets={};q.docs.forEach(d=>secrets[d.id]=d.data());maybeAutoSendDetective();checkAutoProgress();render();},()=>{render();}),
+      db.collection('acts').onSnapshot(q=>{acts={};q.docs.forEach(d=>acts[d.id]=d.data());maybeAutoSendDetective();checkAutoProgress();render();},()=>{render();})
     );
   }else if(me){
     roleUnsubs.push(
